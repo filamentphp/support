@@ -17,6 +17,7 @@ use Filament\Support\View\ComponentAttributeBag as FilamentComponentAttributeBag
 use Filament\Support\View\Components\Contracts\HasColor;
 use Illuminate\Contracts\Support\Htmlable;
 use Illuminate\Database\Connection;
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Query\Expression;
@@ -137,6 +138,21 @@ if (! function_exists('Filament\Support\is_slot_empty')) {
         }
 
         return ! $slot->hasActualContent();
+    }
+}
+
+if (! function_exists('Filament\Support\htmlable_to_text')) {
+    /**
+     * @internal This function is only to be used internally by Filament and is subject to change at any time. Please do not use this function in your own code.
+     */
+    function htmlable_to_text(string | Htmlable | null $text): ?string
+    {
+        if (! ($text instanceof Htmlable)) {
+            return $text;
+        }
+
+        // `e()` does not escape an `Htmlable`, so it is reduced to its text before being used in an HTML attribute.
+        return html_entity_decode(strip_tags($text->toHtml()), ENT_QUOTES | ENT_HTML5, 'UTF-8');
     }
 }
 
@@ -266,34 +282,41 @@ if (! function_exists('Filament\Support\generate_search_column_expression')) {
      */
     function generate_search_column_expression(string $column, ?bool $isSearchForcedCaseInsensitive, Connection $databaseConnection): string | Expression
     {
+        if (! is_database_driver_supported($databaseConnection)) {
+            return $column;
+        }
+
         $driverName = $databaseConnection->getDriverName();
 
         $column = match ($driverName) {
-            'pgsql' => (
+            'pgsql' => '(' . (
                 str($column)->contains('->')
                             ? $databaseConnection->getQueryGrammar()->wrap((string) str($column)->before('->')) . collect(str($column)->after('->')->explode('->')) // Handle JSON path parts
-                                ->map(function ($segment, $index) use ($column): string {
+                                ->map(function ($segment, $index) use ($column, $databaseConnection): string {
                                     // If segment already starts with `>` (from `->>` operator), preserve it
                                     $isExplicitOperatorPrefixed = str($segment)->startsWith('>');
                                     $segment = $isExplicitOperatorPrefixed ? (string) str($segment)->after('>') : $segment;
 
-                                    // Remove single quotes from segment if present to avoid redundant quoting
+                                    // Preserve explicitly quoted object keys while letting the grammar parse array indices.
                                     $isWrappedWithSingleQuotes = str($segment)->startsWith("'") && str($segment)->endsWith("'");
-                                    $segment = $isWrappedWithSingleQuotes ? (string) str($segment)->trim("'") : $segment;
-
-                                    if ($isExplicitOperatorPrefixed) {
-                                        return "->>'{$segment}'";
-                                    }
-
+                                    $pathParts = $isWrappedWithSingleQuotes
+                                        ? [$segment]
+                                        : array_map(
+                                            static fn (string $pathPart): string => (filter_var($pathPart, FILTER_VALIDATE_INT) !== false)
+                                                ? $pathPart
+                                                : "'" . str_replace("'", "''", $pathPart) . "'",
+                                            invade($databaseConnection->getQueryGrammar())->parseJsonPathArrayKeys($segment), /** @phpstan-ignore-line */
+                                        );
+                                    $lastPathPart = array_pop($pathParts);
                                     $totalParts = substr_count($column, '->');
 
-                                    return ($index === ($totalParts - 1))
-                                        ? "->>'{$segment}'"
-                                        : "->'{$segment}'";
+                                    return implode('', array_map(static fn (string $pathPart): string => "->{$pathPart}", $pathParts))
+                                        . (($isExplicitOperatorPrefixed || ($index === ($totalParts - 1))) ? '->>' : '->')
+                                        . $lastPathPart;
                                 })
                                 ->implode('')
                             : $databaseConnection->getQueryGrammar()->wrap($column)
-            ) . '::text',
+            ) . ')::text',
             default => $column,
         };
 
@@ -302,12 +325,20 @@ if (! function_exists('Filament\Support\generate_search_column_expression')) {
             default => str($column)->contains('json_extract('),
         };
 
-        if ($isSearchForcedCaseInsensitive) {
-            if (in_array($driverName, ['mysql', 'mariadb'], true) && str($column)->contains('->') && ! str($column)->startsWith('json_extract(')) {
+        if (
+            ($driverName !== 'pgsql') &&
+            str($column)->contains('->') &&
+            (! str($column)->before('->')->contains('('))
+        ) {
+            if ($isSearchForcedCaseInsensitive && in_array($driverName, ['mysql', 'mariadb'], true)) {
                 [$field, $path] = invade($databaseConnection->getQueryGrammar())->wrapJsonFieldAndPath($column); /** @phpstan-ignore-line */
-                $column = "json_extract({$field}{$path})";
+                $column = "json_unquote(json_extract({$field}{$path}))";
+            } else {
+                $column = $databaseConnection->getQueryGrammar()->wrap($column);
             }
+        }
 
+        if ($isSearchForcedCaseInsensitive) {
             $column = "lower({$column})";
         }
 
@@ -335,6 +366,10 @@ if (! function_exists('Filament\Support\generate_search_term_expression')) {
      */
     function generate_search_term_expression(string $search, ?bool $isSearchForcedCaseInsensitive, Connection $databaseConnection): string
     {
+        if (! is_database_driver_supported($databaseConnection)) {
+            return $search;
+        }
+
         $isSearchForcedCaseInsensitive ??= match ($databaseConnection->getDriverName()) {
             'pgsql' => true,
             default => false,
@@ -352,15 +387,52 @@ if (! function_exists('Filament\Support\generate_search_pattern')) {
     /**
      * @internal This function is only to be used internally by Filament and is subject to change at any time. Please do not use this function in your own code.
      */
-    function generate_search_pattern(string $search, bool $hasLeadingWildcard, bool $hasTrailingWildcard): string
+    function generate_search_pattern(string $search, bool $hasLeadingWildcard, bool $hasTrailingWildcard, ConnectionInterface $databaseConnection): string
     {
-        $search = str_replace(
-            ['!', '[', '%', '_'],
-            ['!!', '![', '!%', '!_'],
-            $search,
-        );
+        $search = is_database_driver_supported($databaseConnection)
+            ? str_replace(
+                ['!', '[', '%', '_'],
+                ['!!', '![', '!%', '!_'],
+                $search,
+            )
+            : str_replace(
+                ['%', '_'],
+                ['\\%', '\\_'],
+                $search,
+            );
 
         return ($hasLeadingWildcard ? '%' : '') . $search . ($hasTrailingWildcard ? '%' : '');
+    }
+}
+
+if (! function_exists('Filament\Support\get_query_orders')) {
+    /**
+     * @internal This function is only to be used internally by Filament and is subject to change at any time. Please do not use this function in your own code.
+     *
+     * @return array<array<string, mixed>>
+     */
+    function get_query_orders(Builder $query): array
+    {
+        $getOrdersMethod = 'getOrders';
+
+        if (
+            (! is_database_driver_supported($query->getConnection())) &&
+            method_exists($query, $getOrdersMethod)
+        ) {
+            return $query->{$getOrdersMethod}();
+        }
+
+        return $query->getQuery()->orders ?? [];
+    }
+}
+
+if (! function_exists('Filament\Support\is_database_driver_supported')) {
+    /**
+     * @internal This function is only to be used internally by Filament and is subject to change at any time. Please do not use this function in your own code.
+     */
+    function is_database_driver_supported(ConnectionInterface $databaseConnection): bool
+    {
+        return method_exists($databaseConnection, 'getDriverName') && in_array($databaseConnection->getDriverName(), ['mariadb', 'mysql', 'pgsql', 'sqlite', 'sqlsrv'], true);
     }
 }
 
@@ -370,6 +442,10 @@ if (! function_exists('Filament\Support\apply_search_constraint')) {
      */
     function apply_search_constraint(Builder $query, string | Expression $column, string $pattern, string $boolean = 'and', bool $isInverse = false): Builder
     {
+        if (! is_database_driver_supported($query->getConnection())) {
+            return $query->whereLike($column, $pattern, false, $boolean, $isInverse);
+        }
+
         $column = $query->getQuery()->getGrammar()->wrap($column);
         $operator = $isInverse ? 'not like' : 'like';
 
