@@ -39,8 +39,8 @@ use Illuminate\Support\Str;
 use Illuminate\Support\Stringable;
 use Illuminate\View\ComponentAttributeBag;
 use Laravel\Octane\Events\RequestReceived;
-use Livewire\Livewire;
 use Livewire\Mechanisms\DataStore;
+use Livewire\Mechanisms\HandleRequests\HandleRequests;
 use Livewire\Mechanisms\PersistentMiddleware\PersistentMiddleware;
 use Spatie\LaravelPackageTools\Package;
 use Spatie\LaravelPackageTools\PackageServiceProvider;
@@ -116,6 +116,7 @@ class SupportServiceProvider extends PackageServiceProvider
                 ->allowSafeElements()
                 ->allowRelativeLinks()
                 ->allowRelativeMedias()
+                ->dropAttribute('id', '*')
                 ->allowAttribute('class', allowedElements: '*')
                 ->allowAttribute('data-color', allowedElements: '*')
                 ->allowAttribute('data-cols', allowedElements: '*')
@@ -139,7 +140,8 @@ class SupportServiceProvider extends PackageServiceProvider
         $this->app->bind(
             'originalRequest',
             function () {
-                if (! Livewire::isLivewireRequest()) {
+                // Use the matched route, not the `X-Livewire` header, so update requests always restore the page's route parameters from the snapshot.
+                if (! app(HandleRequests::class)->isLivewireRoute()) {
                     return request();
                 }
 
