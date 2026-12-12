@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use ReflectionClass;
 use ReflectionException;
+use ReflectionType;
 
 trait CanReadModelSchemas
 {
@@ -74,13 +75,13 @@ trait CanReadModelSchemas
             $type = $modelInstanceReflection->getMethod($guessedRelationshipName)->getReturnType();
 
             if (
-                (! $type) ||
+                (! $type instanceof ReflectionType) ||
                 (! method_exists($type, 'getName')) ||
                 ($type->getName() !== BelongsTo::class)
             ) {
                 return null;
             }
-        } catch (ReflectionException $exception) {
+        } catch (ReflectionException) {
             return null;
         }
 
@@ -162,7 +163,7 @@ trait CanReadModelSchemas
 
         $values = is_null($values) ? [] : match ($type) {
             'string', 'char', 'binary', 'bit' => ['length' => (int) $values[0]],
-            'enum' => ['values' => array_map(fn (string $value): string => trim($value, '\''), $values)],
+            'enum' => ['values' => array_map(fn (string $value): string => trim($value, "'"), $values)],
             default => [],
         };
 
@@ -289,7 +290,7 @@ trait CanReadModelSchemas
 
         return array_filter(
             $casts,
-            fn (mixed $cast): bool => is_string($cast) ? enum_exists($cast) : false,
+            fn (mixed $cast): bool => is_string($cast) && enum_exists($cast),
         );
     }
 }
